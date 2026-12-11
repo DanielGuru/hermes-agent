@@ -18,6 +18,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from agent.delegation_context import owned_kanban_task
+from agent.inline_tool_executors import INLINE_TOOL_EXECUTORS, is_context_engine_tool
+from agent.memory_manager_tools import memory_provider_tools_exposed, normalize_tool_schema
 from agent.prompt_cache_scope import conversation_id
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, EXECUTION_GUIDANCE_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE,
@@ -29,6 +31,7 @@ from agent.prompt_builder import (
 from agent import prompt_builder as _pb
 from agent.runtime_cwd import resolve_agent_cwd, resolve_context_cwd
 from hermes_constants import get_default_hermes_root, get_hermes_home
+from tools.registry import registry
 from utils import is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -286,18 +289,77 @@ def _profile_name_for_home(home: Path) -> str:
         return "default"
 
 
+def _external_memory_writable(agent: Any, names: set[str]) -> bool:
+    """Require a declared write tool routed to an external provider and visible this session."""
+    mm = getattr(agent, "_memory_manager", None)
+    if not names or mm is None or getattr(mm, "read_only", False):
+        return False
+    owners = getattr(mm, "_tool_to_provider", None)
+    providers = getattr(mm, "providers", None)
+    if not isinstance(owners, dict) or not isinstance(providers, (list, tuple)):
+        return False
+    agent_tools = getattr(agent, "tools", None)
+    if not isinstance(agent_tools, (list, tuple)) or not memory_provider_tools_exposed(agent):
+        return False
+    visible_fns = {
+        fn["name"]: fn
+        for item in agent_tools
+        if isinstance(item, dict)
+        and isinstance(fn := item.get("function"), dict)
+        and isinstance(fn.get("name"), str)
+    }
+    for provider in providers:
+        try:
+            if provider.name == "builtin":
+                continue
+            write_tool_names = getattr(provider, "write_tool_names", None)
+            if not callable(write_tool_names):
+                continue
+            declared = write_tool_names()
+            if not isinstance(declared, (list, tuple, set, frozenset)):
+                continue
+            candidates = {name.strip() if isinstance(name, str) else "" for name in declared}
+            if "" in candidates:
+                continue
+            candidates.intersection_update(names)
+            if not candidates:
+                continue
+            for raw_schema in provider.get_tool_schemas():
+                schema = normalize_tool_schema(raw_schema)
+                if schema is None:
+                    continue
+                name = schema["name"]
+                # Even a matching schema is ambiguous when the registry owns the name too.
+                if (
+                    name in candidates
+                    and owners.get(name) is provider
+                    and visible_fns.get(name) == schema
+                    and name != "delegate_task"
+                    and name not in INLINE_TOOL_EXECUTORS
+                    and not is_context_engine_tool(agent, name)
+                    and registry.get_entry(name) is None
+                ):
+                    return True
+        except Exception:
+            logger.debug("Could not resolve writable memory tools for %s", type(provider).__name__, exc_info=True)
+    return False
+
+
 def _tool_guidance_block(agent: Any) -> Optional[str]:
     """Tool-aware behavioral guidance, injected only when the tools are loaded."""
     names = agent.valid_tool_names
+    external_memory_writable = _external_memory_writable(agent, names)
+    builtin_memory_available = "memory" in names
     # With both memory stores disabled no store is built, so the full guidance
     # would steer the model at a tool that always answers "Memory is not
     # available"; with only USER.md enabled the narrower block is used.
     memory_guidance = None
-    if "memory" in names:
+    if builtin_memory_available or external_memory_writable:
         memory_guidance = _pb.build_memory_guidance(
-            getattr(agent, "_memory_enabled", True),
-            getattr(agent, "_user_profile_enabled", True),
+            builtin_memory_available and getattr(agent, "_memory_enabled", True),
+            builtin_memory_available and getattr(agent, "_user_profile_enabled", True),
             skill_manage_available="skill_manage" in names,
+            external_memory_writable=external_memory_writable,
         )
     # Kanban lifecycle: resolved once at __init__ (_kanban_worker_guidance);
     # fallback paths must also limit task protocol guidance to dispatcher workers.

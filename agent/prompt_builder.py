@@ -197,31 +197,47 @@ HERMES_AGENT_HELP_GUIDANCE_NO_SKILLS = (
 # Keep the every-session memory scope even when task knowledge cannot be saved as a skill.
 def build_memory_guidance(
     memory_enabled: bool = True, profile_enabled: bool = True, *, skill_manage_available: bool = True,
+    external_memory_writable: bool = False,
 ) -> str:
     """Adapt store and skill-write guidance without widening what belongs in memory."""
-    if not memory_enabled and not profile_enabled:
+    if not (memory_enabled or profile_enabled or external_memory_writable):
         return ""
     if memory_enabled:
         frame = (
             "You have persistent memory, carried across sessions and loaded "
             "into each new session's context; the memory tool's schema defines what belongs there. "
         )
-    else:
+    elif profile_enabled:
         frame = (
             "You have a persistent user profile, carried across sessions and "
             "loaded into each new session's context; save durable facts about the user with the "
             "memory tool (target='user') — the built-in notes store is disabled, so never target='memory'. "
         )
-    skill_routing = (
-        "Skills come first: when you learn something while doing a task — a "
-        "procedure, a pitfall, and the user's preferences and corrections "
-        "for that kind of work — record it in the skill you used or built "
-        "for the task (skill_manage), where it loads only when relevant. "
-        if skill_manage_available else
-        "Task-specific knowledge — procedures, pitfalls, and the user's preferences "
-        "and corrections for that kind of work — belongs in skills, not in memory, "
-        "even when skill writing is unavailable. "
-    )
+    else:
+        frame = ""
+    if external_memory_writable:
+        skill_routing = (
+            "Skills are only for timeless procedures, commands, and workflow invariants. "
+            + ("Record these with skill_manage. " if skill_manage_available else
+               "Keep procedures in skills, not in built-in memory. ")
+            + "Keep project status, roadmap notes, live config, and history out of skills. "
+            "Use external long-term memory tools for durable domain facts, decisions and their rationale, "
+            "state changes, entity quirks, experiment outcomes, and situational user preferences and corrections."
+        )
+        if not frame:
+            return skill_routing
+        skill_routing += " For built-in memory only: "
+    else:
+        skill_routing = (
+            "Skills come first: when you learn something while doing a task — a "
+            "procedure, a pitfall, and the user's preferences and corrections "
+            "for that kind of work — record it in the skill you used or built "
+            "for the task (skill_manage), where it loads only when relevant. "
+            if skill_manage_available else
+            "Task-specific knowledge — procedures, pitfalls, and the user's preferences "
+            "and corrections for that kind of work — belongs in skills, not in memory, "
+            "even when skill writing is unavailable. "
+        )
     return frame + skill_routing + (
         "Memory is the narrow exception for facts that apply to EVERY "
         "session regardless of task (who the user is, environment facts, "
